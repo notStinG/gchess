@@ -1,0 +1,5 @@
+lichess_out/*.duckdb
+lichess_out/*.duckdb.wal
+lichess_out/*.parquet
+lichess_out/by_time_class/
+*.csv

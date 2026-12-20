@@ -1,6 +1,8 @@
 """
 Lichess openings x time control: findings brief (Streamlit + Plotly)
 ===================================================================
+Reads lichess_out/lichess.duckdb made by the notebook. Close the notebook (or run
+con.close() in it) before starting the app, or the database file may be locked.
 
 
 Run:
@@ -33,6 +35,9 @@ st.set_page_config(page_title="Which opening should you learn?", layout="wide")
 # and `opening_stats` views on top of it, so it works whichever columns your
 # notebook kept. Any column that's missing (e.g. white_score, elo_band) is
 # worked out from the basic ones (result, white_elo, black_elo, opening).
+# Openings chosen by Black that don't have "Defense" in the name (same list as the notebook)
+BLACK_EXTRA = ["Englund Gambit", "Benko Gambit", "Old Benoni", "Latvian Gambit", "Elephant Gambit"]
+
 BAND_SQL = """CASE WHEN {x} < 1000 THEN 'beginner (<1000)'
                    WHEN {x} < 1500 THEN 'novice (1000-1499)'
                    WHEN {x} < 2000 THEN 'intermediate (1500-1999)'
@@ -60,31 +65,49 @@ def build_views(con):
     has_evals = {"eval_after_5", "eval_after_10", "eval_after_15",
                  "blunders_white", "blunders_black"} <= cols
     if has_evals:
-        ev_w = "blunders_white AS own_blunders, blunders_black AS opp_blunders"
-        ev_b = "blunders_black, blunders_white"
+        own = "CASE WHEN chooser = 'white' THEN blunders_white ELSE blunders_black END"
+        opp = "CASE WHEN chooser = 'white' THEN blunders_black ELSE blunders_white END"
     else:
-        ev_w = "NULL::DOUBLE AS own_blunders, NULL::DOUBLE AS opp_blunders"
-        ev_b = "NULL, NULL"
+        own = opp = "NULL::DOUBLE"
 
-    # one row per (game, side), same idea as in the notebook
+    # One row per game, counted for the side that CHOSE the opening (same as the notebook):
+    # Black for "...Defense" openings (+ a few gambits), White for the rest.
+    # "Gambit Accepted/Declined" is merged into the main gambit (the opponent picks that part).
+    black_extra = ", ".join("'" + o.replace("'", "''") + "'" for o in BLACK_EXTRA)
     con.execute(f"""
     CREATE OR REPLACE VIEW player_games AS
-    SELECT time_class, 'white' AS side, white_band AS player_band, opening_family,
-           white_score AS score, white_score - expected_white AS score_over_exp, {ev_w}
-    FROM games
-    UNION ALL
-    SELECT time_class, 'black', black_band, opening_family,
-           1 - white_score, (1 - white_score) - (1 - expected_white), {ev_b}
-    FROM games""")
+    WITH base AS (
+        SELECT *, regexp_replace(opening_family, ' (Accepted|Declined)$', '') AS opening_base
+        FROM games
+    ), tagged AS (
+        SELECT *,
+               CASE WHEN regexp_matches(opening_base, 'Defen[cs]e')
+                            OR opening_base IN ({black_extra})
+                       THEN 'black' ELSE 'white' END AS chooser
+        FROM base
+    ), scored AS (
+        SELECT time_class, chooser AS side,
+               CASE WHEN chooser = 'white' THEN white_band ELSE black_band END AS player_band,
+               opening_base AS opening_family, termination,
+               CASE WHEN chooser = 'white' THEN white_score ELSE 1 - white_score END AS score,
+               CASE WHEN chooser = 'white' THEN white_score - expected_white
+                    ELSE expected_white - white_score END AS score_over_exp,
+               {own} AS own_blunders, {opp} AS opp_blunders
+        FROM tagged
+    )
+    -- edge = score over expectation minus the average for that colour & time control
+    -- (takes out White's first-move advantage so White and Black openings compare fairly)
+    SELECT *, score_over_exp - avg(score_over_exp) OVER (PARTITION BY time_class, side) AS edge
+    FROM scored""")
 
     con.execute("""
     CREATE OR REPLACE VIEW opening_stats AS
     SELECT time_class, player_band, side, opening_family,
-           count(*)                                     AS n,
-           avg(score)                                   AS score,
-           avg(score_over_exp)                          AS score_over_exp,
-           stddev_samp(score_over_exp) / sqrt(count(*)) AS se,
-           avg((score = 0.5)::INT)                      AS draw_rate
+           count(*)                           AS n,
+           avg(score)                         AS score,
+           avg(edge)                          AS edge,
+           stddev_samp(edge) / sqrt(count(*)) AS se,
+           avg((score = 0.5)::INT)            AS draw_rate
     FROM player_games GROUP BY ALL""")
     return cols, has_evals
 
@@ -129,7 +152,7 @@ def in_order(values, order):
 
 # ------------------------------------------------------------------ sidebar filters
 st.sidebar.header("Filters")
-min_n = st.sidebar.slider("Min games per opening (MIN_N)", 10, 500, 50, step=10,
+min_n = st.sidebar.slider("Min games per opening (MIN_N)", 50, 2000, 300, step=50,
                           help="An opening needs at least this many games in a cell to be ranked.")
 time_classes = in_order(q("SELECT DISTINCT time_class FROM games")["time_class"].tolist(),
                         TIME_CLASS_ORDER)
@@ -145,9 +168,11 @@ st.title("Which opening should you learn for your time control?")
 st.markdown(
     "**Question.** For a given time control and rating band, which openings score better "
     "than the players' ratings predict?\n\n"
-    "**Measure.** *Score over expectation* = actual score minus the Elo-predicted score. "
-    "+0.03 means you score 3 points per 100 games more than the rating gap says you should. "
-    "Openings are ranked by the **lower 95% bound**, so a small lucky sample can't win.")
+    "**Measure.** *Edge* = actual score minus the Elo-predicted score, compared with the "
+    "average opening for the same colour and time control (this removes White's first-move "
+    "advantage). +1.0 means 1 extra point per 100 games. Each game is counted for the side "
+    "that **chose** the opening. Openings are ranked by the **lower 95% bound**, so a small "
+    "lucky sample can't win.")
 
 # ------------------------------------------------------------------ 2. DATA
 st.header("1. The data")
@@ -180,9 +205,9 @@ st.caption("Cells with few games give noisy answers. Raise the loader's max game
 st.header(f"2. Best openings: {tc_pick}, {band_pick}, as {side_pick}")
 best = q("""
     SELECT time_class, player_band, side, opening_family, n,
-           round(score, 3) AS score, round(score_over_exp, 3) AS score_over_exp,
-           round(score_over_exp - 1.96 * se, 3) AS soe_low95,
-           round(score_over_exp + 1.96 * se, 3) AS soe_high95,
+           round(score, 3) AS score, round(edge, 3) AS edge,
+           round(edge - 1.96 * se, 3) AS soe_low95,
+           round(edge + 1.96 * se, 3) AS soe_high95,
            round(draw_rate, 3) AS draw_rate
     FROM opening_stats
     WHERE n >= $min_n AND time_class = $tc AND player_band = $band AND side = $side
@@ -194,74 +219,77 @@ if best.empty:
 else:
     top = best.iloc[0]
     verdict = "worth learning" if top.soe_low95 > 0 else "no clear edge yet, needs more games"
-    st.success(f"**{top.opening_family}** scores **{top.score_over_exp * 100:+.1f} pts** over "
-               f"Elo expectation (n = {top.n:,}, lower bound {top.soe_low95 * 100:+.1f}) "
+    st.success(f"**{top.opening_family}** has an edge of **{top.edge * 100:+.1f} pts** per 100 games"
+               f" (n = {top.n:,}, lower bound {top.soe_low95 * 100:+.1f}) "
                f"→ {verdict}.")
 
     plot = best.sort_values("soe_low95")          # best ends up at the top of the chart
-    fig = px.scatter(plot, x="score_over_exp", y="opening_family",
-                     error_x=plot.soe_high95 - plot.score_over_exp,
-                     error_x_minus=plot.score_over_exp - plot.soe_low95,
+    fig = px.scatter(plot, x="edge", y="opening_family",
+                     error_x=plot.soe_high95 - plot.edge,
+                     error_x_minus=plot.edge - plot.soe_low95,
                      color_discrete_sequence=[SIDE_COLORS[side_pick]],
                      hover_data={"n": ":,", "score": ":.3f", "soe_low95": ":.3f",
                                  "draw_rate": ":.3f"},
-                     labels={"score_over_exp": "Score over Elo expectation (with 95% range)",
+                     labels={"edge": "Edge vs. average opening (with 95% range)",
                              "opening_family": ""},
                      title="Top 10 openings, ranked by the lower end of the 95% range")
     fig.add_vline(x=0, line_dash="dot", line_color="grey")
     fig.update_traces(marker_size=10)
     st.plotly_chart(fig, width="stretch")
-    st.caption("A dot right of the dotted line means the opening beats expectation. "
-               "If the whole bar is right of the line, the edge is unlikely to be luck. "
-               "As White, a Black defence name (e.g. Caro-Kann) means how you score facing it.")
+    st.caption("A dot right of the dotted line means the opening beats the average opening. "
+               "If the whole bar is right of the line, the edge is unlikely to be luck.")
     with st.expander("Table"):
         st.dataframe(best, width="stretch", hide_index=True)
 
 # ------------------------------------------------------------------ 4. TIME CONTROL
-st.header("3. Does the same opening work in bullet and classical?")
+st.header("3. Does the same opening work in bullet and rapid?")
+st.caption("Classical is left out of this comparison: only ~6,000 games, too few to compare openings.")
 q3 = q("""
     SELECT side, opening_family,
-           count(*) FILTER (time_class = 'bullet')    AS n_bullet,
-           count(*) FILTER (time_class = 'classical') AS n_classical,
-           round(avg(score_over_exp) FILTER (time_class = 'bullet'), 3)    AS soe_bullet,
-           round(avg(score_over_exp) FILTER (time_class = 'blitz'), 3)     AS soe_blitz,
-           round(avg(score_over_exp) FILTER (time_class = 'rapid'), 3)     AS soe_rapid,
-           round(avg(score_over_exp) FILTER (time_class = 'classical'), 3) AS soe_classical,
-           round(soe_bullet - soe_classical, 3) AS bullet_minus_classical
+           count(*) FILTER (time_class = 'bullet') AS n_bullet,
+           count(*) FILTER (time_class = 'blitz')  AS n_blitz,
+           count(*) FILTER (time_class = 'rapid')  AS n_rapid,
+           round(100 * avg(edge) FILTER (time_class = 'bullet'), 2) AS bullet,
+           round(100 * avg(edge) FILTER (time_class = 'blitz'), 2)  AS blitz,
+           round(100 * avg(edge) FILTER (time_class = 'rapid'), 2)  AS rapid,
+           round(bullet - rapid, 2) AS bullet_minus_rapid
     FROM player_games WHERE side = $side GROUP BY ALL
-    HAVING least(n_bullet, n_classical) >= $min_n
-    ORDER BY bullet_minus_classical DESC""", min_n=min_n, side=side_pick)
+    HAVING least(n_bullet, n_blitz, n_rapid) >= $min_n
+    ORDER BY bullet_minus_rapid DESC""", min_n=min_n, side=side_pick)
 
 if q3.empty:
-    st.info("Not enough games in both bullet and classical. Lower the slider or load more games.")
+    st.info("Not enough games in bullet, blitz and rapid. Lower the slider.")
 else:
-    # biggest gaps both ways: 6 that do better in bullet, 6 that do better in classical
-    show = pd.concat([q3.head(6), q3.tail(6)]).drop_duplicates("opening_family")
-    fig = px.bar(show.sort_values("bullet_minus_classical"),
-                 x="bullet_minus_classical", y="opening_family", orientation="h",
-                 color=show.sort_values("bullet_minus_classical")["bullet_minus_classical"] > 0,
-                 color_discrete_map={True: TC_COLORS["bullet"], False: TC_COLORS["classical"]},
-                 hover_data=["n_bullet", "n_classical", "soe_bullet", "soe_classical"],
-                 labels={"bullet_minus_classical": "Score over expectation: bullet minus classical",
-                         "opening_family": "", "color": "Better in bullet"},
-                 title=f"As {side_pick}: openings that gain or lose the most going from classical to bullet")
+    rho = q3[["bullet", "rapid"]].corr(method="spearman").iloc[0, 1]
+    st.metric("Rank correlation, bullet vs rapid (1 = same ranking)", f"{rho:.2f}",
+              help=f"Spearman correlation over {len(q3)} openings played as {side_pick}.")
+
+    # biggest gaps both ways: up to 6 that do better in bullet, 6 that do better in rapid
+    show = (pd.concat([q3.head(6), q3.tail(6)]).drop_duplicates("opening_family")
+              .sort_values("bullet_minus_rapid"))
+    show["better in"] = show["bullet_minus_rapid"].gt(0).map({True: "bullet", False: "rapid"})
+    fig = px.bar(show, x="bullet_minus_rapid", y="opening_family", orientation="h",
+                 color="better in",
+                 color_discrete_map={"bullet": TC_COLORS["bullet"], "rapid": TC_COLORS["blitz"]},
+                 hover_data=["n_bullet", "n_rapid", "bullet", "rapid"],
+                 labels={"bullet_minus_rapid": "Edge in bullet minus edge in rapid (pts per 100 games)",
+                         "opening_family": ""},
+                 title=f"As {side_pick}: openings that gain or lose the most going from rapid to bullet")
     fig.add_vline(x=0, line_color="grey")
     st.plotly_chart(fig, width="stretch")
-    st.caption("Right = the opening works better in bullet than in classical; "
+    st.caption("Right = the opening works better in bullet than in rapid; "
                "left = better with more time on the clock.")
 
-    # line view: one opening across all four time controls
-    pick = st.multiselect("Compare openings across all time controls",
+    # line view: one opening across the three time controls
+    pick = st.multiselect("Compare openings across time controls",
                           q3.opening_family.tolist(), default=q3.opening_family.tolist()[:3])
     if pick:
         long = (q3[q3.opening_family.isin(pick)]
-                .melt(id_vars="opening_family",
-                      value_vars=["soe_bullet", "soe_blitz", "soe_rapid", "soe_classical"],
-                      var_name="time_class", value_name="score_over_exp"))
-        long["time_class"] = long["time_class"].str.replace("soe_", "")
-        fig = px.line(long, x="time_class", y="score_over_exp", color="opening_family",
-                      markers=True, labels={"time_class": "", "score_over_exp": "Score over expectation",
-                                            "opening_family": "Opening"})
+                .melt(id_vars="opening_family", value_vars=["bullet", "blitz", "rapid"],
+                      var_name="time_class", value_name="edge"))
+        fig = px.line(long, x="time_class", y="edge", color="opening_family", markers=True,
+                      labels={"time_class": "", "edge": "Edge (pts per 100 games)",
+                              "opening_family": "Opening"})
         fig.add_hline(y=0, line_dash="dot", line_color="grey")
         st.plotly_chart(fig, width="stretch")
 
@@ -360,11 +388,11 @@ else:
 st.header("Recommendations: the best opening for every cell")
 recs = q("""
     SELECT time_class, player_band, side, opening_family, n,
-           round(100 * score_over_exp, 1) AS pts_over_exp,
-           round(100 * (score_over_exp - 1.96 * se), 1) AS low95_pts
+           round(100 * edge, 1) AS edge_pts,
+           round(100 * (edge - 1.96 * se), 1) AS low95_pts
     FROM opening_stats WHERE n >= $min_n
     QUALIFY row_number() OVER (PARTITION BY time_class, player_band, side
-                               ORDER BY score_over_exp - 1.96 * se DESC) = 1""", min_n=min_n)
+                               ORDER BY edge - 1.96 * se DESC) = 1""", min_n=min_n)
 if recs.empty:
     st.info("No opening reached the minimum sample size.")
 else:
@@ -379,5 +407,6 @@ else:
     st.download_button("Download as CSV", recs.to_csv(index=False), "recommendations.csv")
 
 st.markdown("**Limits.** One month of Lichess games; opening names come from Lichess's "
-            "classifier; score over expectation controls for rating gap but not for "
-            "player style or preparation.")
+            "classifier; which side 'chose' an opening is decided from its name; classical has "
+            "too few games to rank; the edge controls for rating gap and colour but not for "
+            "player style or preparation (correlation, not causation).")
