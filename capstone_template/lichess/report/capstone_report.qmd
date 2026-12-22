@@ -1,0 +1,74 @@
+---
+title: "RIG: The opening line"
+subtitle: "Certified Data Analyst (CDA) Capstone Executive Report"
+author: "Reyes Loh, Ian Ang, Gerrard Choo"
+date: "2026-12-21"
+format:
+  html:
+    toc: true
+    theme: cosmo
+    embed-resources: true
+---
+
+## 1. Executive Summary
+- **Core Questions:** Which openings score best at each time control, and do the best openings change with the time control and player rating?
+- **Headline Finding:** No single ranking fits everyone. Bullet and blitz rankings are similar (rank correlation 0.80), but bullet and rapid agree much less (0.49). The top-ranked choice also differs by rating band and colour.
+- **Recommended Action:** Use the dashboard to pick an opening for your time control, rating and colour, favouring those marked as a clear edge.
+
+**Edge** means the result of the player who chose the opening, minus what the rating gap predicts, relative to the average opening for that colour and time control. +1.0 is one extra point per 100 games.
+
+## 2. Data Source & Hygiene
+- **Source:** [Lichess Open Database](https://database.lichess.org/), standard rated games. We used 9,944,137 games taken from the start of the January 2026 file.
+- **Cleaning Steps:** Removed exact duplicate rows (`SELECT DISTINCT`); kept only decisive or drawn results; excluded abandoned, unterminated and rules-infraction games; dropped games with a missing rating, opening or clock; cast ratings and clock settings to numbers; derived time control, rating band, expected score and opening family.
+- **Output:** 9,909,107 games, saved to DuckDB. The dashboard uses bullet, blitz, rapid and classical (9,804,013 games).
+- **Ranking Rule:** Openings are ranked by the lower end of the 95% confidence interval. A "clear edge" means that lower end is above zero. Rating-band results need at least 300 games.
+
+## 3. Key Findings & Evidence
+### Finding 1: The best openings change with the time control
+
+Top-ranked opening per time control, all ratings combined:
+
+| Time control | White (edge, games) | Black (edge, games) |
+|:--|:--|:--|
+| Bullet | Rapport-Jobava System (+2.3, 11,528) | Elephant Gambit (+2.3, 10,094) |
+| Blitz | Danish Gambit (+2.8, 14,889) | Elephant Gambit (+1.5, 16,433) |
+| Rapid | Scotch Game (+3.0, 44,366) | East Indian Defense (+4.4, 1,281) |
+| Classical | Queen's Gambit (+5.0, 2,470) | French Defense (+3.0, 4,069) |
+
+![Edge of the 16 most-played openings in bullet, blitz and rapid](lichess_out/chart_heatmap.png)
+
+Rank correlation of opening edge (Spearman, 73 openings):
+
+| | Bullet | Blitz |
+|:--|--:|--:|
+| **Blitz** | 0.80 | |
+| **Rapid** | 0.49 | 0.73 |
+
+The further apart two time controls are, the less their rankings agree. The clock also changes how games end: 52.5% of bullet games finish on time, against 23.5% in blitz and 10.6% in rapid. This may help explain the differences, but we did not test it.
+
+### Finding 2: The best opening also depends on rating
+
+Top-ranked opening by rating band in blitz. All of these have a clear edge.
+
+| Rating | White (edge, games) | Black (edge, games) |
+|:--|:--|:--|
+| Below 1000 | Rapport-Jobava System (+5.9, 918) | Sicilian Defense (+3.1, 9,212) |
+| 1000 to 1499 | Scotch Game (+2.8, 38,320) | French Defense (+1.6, 83,352) |
+| 1500 to 1999 | Danish Gambit (+3.2, 8,470) | Benko Gambit (+3.8, 1,733) |
+| 2000 and above | Center Game (+3.4, 2,038) | Elephant Gambit (+4.5, 1,781) |
+
+No two rating bands share the same top pick for either colour.
+
+## 4. Limitations & Caveats
+- **Narrow time window:** The sample comes from the start of the month and is not a random sample of January. It starts on 1 January 2026, so it may reflect unusual holiday play and may not generalise.
+- **Correlation, not causation:** Players choose their openings. Someone who plays the Danish Gambit may have studied it heavily, so switching to it will not necessarily give you the same edge.
+- **Many comparisons:** We tested many openings across many groups without correcting for it, so some "clear edges" are likely to be chance, especially where the lower bound is close to zero.
+- **Small effects:** Most edges are a few points per 100 games. Study and practice probably matter far more than the choice itself.
+- **Classical is thin:** It has 68,004 games, far fewer than the other time controls, so treat its picks with more caution. The heatmap and rank correlations leave it out.
+- **Classification rule:** Openings with "Defense" in the name, plus a short list of exceptions, are credited to Black and the rest to White. Some may be misassigned.
+- **Ratings:** Ratings are separate for each time control, so a rating band does not mean the same strength across them.
+
+## 5. Recommendations ("So What?")
+1. **Choose by time control first, then rating and colour.** Expected impact: a shortlist that matches the games you actually play. Metric to monitor: your score minus your rating-expected score, per time control.
+2. **Learn one clear-edge opening per colour and keep it.** For example, a 1500 to 1999 blitz player could try the Danish Gambit and the Benko Gambit. Expected impact: about 3 to 4 extra points per 100 games at best, if the association carries over to you. Metric to monitor: results over several hundred games, since 100 games has a margin of error of roughly ±9 points.
+3. **Before relying on these rankings, validate them on another sample (team next step).** Draw games randomly from across several months and check which clear edges remain. Metric to monitor: the share of current picks that still have a lower bound above zero.
