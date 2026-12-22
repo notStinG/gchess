@@ -29,7 +29,11 @@ ALL_TCS = ["bullet", "blitz", "rapid", "classical"]
 BAND_ORDER = ["beginner (<1000)", "novice (1000-1499)",
               "intermediate (1500-1999)", "high (2000+)"]
 # Openings chosen by Black that don't have "Defense" in the name (same list as the notebook)
-BLACK_EXTRA = ["Englund Gambit", "Benko Gambit", "Old Benoni", "Latvian Gambit", "Elephant Gambit"]
+BLACK_EXTRA = [
+    "Englund Gambit", "Benko Gambit", "Old Benoni", "Latvian Gambit",
+    "Elephant Gambit", "Russian Game", "Benoni", "Modern Benoni",
+    "Queen's Gambit Refused", "Rousseau Gambit", "Hippopotamus",
+]
 
 # Colours: one meaning each, used the same way on every chart
 BLUE, RED, ORANGE, GREY = "#257de0", "#ec4647", "#f47230", "#9a9a9a"
